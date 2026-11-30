@@ -22,6 +22,11 @@ from utils import (
 )
 import logging
 from dao.prog.da_base import DaBase
+from dao.prog.winter_buffer_logic import (
+    compute_valley_mask,
+    valley_end_indices,
+    winter_buffer_active,
+)
 
 
 class DaCalc(DaBase):
@@ -186,6 +191,32 @@ class DaCalc(DaBase):
         for u in range(U):
             pl_avg.append(p_avg)
 
+        # Optional winter buffer (vul-in-dal) — soft costs / PV underbias
+        wb_cfg = getattr(self.config, "winter_buffer", None)
+        wb_active, wb_params = winter_buffer_active(
+            wb_cfg, ha_getter, dt.datetime.now().month
+        )
+        if wb_active:
+            wb_valley_mask = compute_valley_mask(
+                pl,
+                max_valleys=wb_params["max_valleys"],
+                valley_max_hours=wb_params["valley_max_hours"],
+                interval=self.interval,
+            )
+            logging.info(
+                "Winter buffer ACTIEF: valleys=%s/%s, soc_target=%.1f%%, "
+                "soc_reserve=%.1f%%, pv_underbias=%.2f",
+                sum(1 for x in wb_valley_mask if x),
+                U,
+                wb_params["soc_target"],
+                wb_params["soc_reserve"],
+                wb_params["pv_underbias"],
+            )
+        else:
+            wb_valley_mask = [False] * U
+            if wb_cfg is not None:
+                logging.info("Winter buffer niet actief (switch/seizoen)")
+
         # base load
         if self.use_calc_baseload:
             logging.info(f"Zelf berekende baseload")
@@ -309,6 +340,28 @@ class DaCalc(DaBase):
                 )
                 solar_name = solar_option.name.replace(" ", "_").replace("-", "_")
                 prog_data[solar_name] = solar_prog["prediction"]
+
+        if wb_active and wb_params.get("pv_underbias", 1.0) < 0.999:
+            _pv_f = float(wb_params["pv_underbias"])
+            for col in list(prog_data.columns):
+                if col.startswith("pv_") or "prediction" in col.lower():
+                    continue
+                # Scale solar device columns (names sanitized with underscores)
+            for s in range(solar_num):
+                solar_name = self.solar[s].name.replace(" ", "_").replace("-", "_")
+                if solar_name in prog_data.columns:
+                    prog_data[solar_name] = prog_data[solar_name] * _pv_f
+            for b in range(B):
+                for s in range(len(self.battery_options[b].solar)):
+                    solar_name = (
+                        self.battery_options[b]
+                        .solar[s]
+                        .name.replace(" ", "_")
+                        .replace("-", "_")
+                    )
+                    if solar_name in prog_data.columns:
+                        prog_data[solar_name] = prog_data[solar_name] * _pv_f
+            logging.info("Winter buffer: PV-prognose × %.2f", _pv_f)
 
         # prog_data = prog_data.reset_index()
         # make sure indexes pair with number of rows
@@ -600,6 +653,9 @@ class DaCalc(DaBase):
                     f"'lower limit' ({lower_limit[b]})"
                 )
                 opt_low_lvl = lower_limit[b]
+
+            if wb_active:
+                opt_low_lvl = max(opt_low_lvl, float(wb_params["soc_reserve"]))
 
             opt_low_level.append(opt_low_lvl)
 
@@ -3046,6 +3102,41 @@ class DaCalc(DaBase):
         else:
             p_bat = sum(pt) / U
 
+        # Winter buffer soft extras (linear; no new binaries)
+        wb_fill_cost = model.add_var(var_type=CONTINUOUS, lb=0, ub=1000)
+        wb_idle_cost = model.add_var(var_type=CONTINUOUS, lb=0, ub=1000)
+        if wb_active:
+            ends = valley_end_indices(wb_valley_mask)
+            fill_pen = float(wb_params["fill_penalty"])
+            idle_pen = float(wb_params["idle_import_penalty"])
+            soc_tgt = float(wb_params["soc_target"])
+            fill_expr_terms = []
+            for b in range(B):
+                for u_end in ends:
+                    deficit = model.add_var(var_type=CONTINUOUS, lb=0, ub=100)
+                    model += deficit >= soc_tgt - soc[b][u_end]
+                    fill_expr_terms.append(deficit * one_soc[b] * fill_pen)
+            idle_expr_terms = [
+                c_l[u] * idle_pen for u in range(U) if not wb_valley_mask[u]
+            ]
+            if fill_expr_terms:
+                model += wb_fill_cost == xsum(fill_expr_terms)
+            else:
+                model += wb_fill_cost == 0
+            if idle_expr_terms:
+                model += wb_idle_cost == xsum(idle_expr_terms)
+            else:
+                model += wb_idle_cost == 0
+            logging.info(
+                "Winter buffer soft costs: valley_ends=%s, fill_pen=%.3f, idle_pen=%.3f",
+                ends,
+                fill_pen,
+                idle_pen,
+            )
+        else:
+            model += wb_fill_cost == 0
+            model += wb_idle_cost == 0
+
         # alles in kWh * prijs = kosten in euro
         model += cost == (
             xsum(c_l[u] * pl[u] - c_t[u] * pt[u] for u in range(U))
@@ -3063,6 +3154,8 @@ class DaCalc(DaBase):
             - (boiler_temp[U] - boiler_temp[0])
             * (spec_heat_boiler / (3600 * cop_boiler))
             * p_avg
+            + wb_fill_cost
+            + wb_idle_cost
         )
 
         #####################################################

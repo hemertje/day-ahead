@@ -19,6 +19,8 @@ __pycache__/
 dao/data/*.csv
 /dao/data/batteries.json
 .venv
+.venv311
+data/vul_calc/
 dao/data/options_unversioned.json
 dao/pred/data/da_prediction.pkl
 dao/data/options_new.json
@@ -26,3 +28,6 @@ dao/data/options_new.json
 /dao/data/task_state.json
 /dao/data/options_v0.json
 /dao/data/.flask_secret_key
+
+# Local live DAO backups (may contain secrets)
+_backup-dao-live-*/

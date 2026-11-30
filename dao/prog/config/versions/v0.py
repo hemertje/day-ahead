@@ -28,6 +28,7 @@ from ..models.devices.boiler import BoilerConfig
 from ..models.devices.heating import HeatingConfig
 from ..models.devices.machines import MachineConfig
 from ..models.xgboost import XGBoostConfig
+from ..models.winter_buffer import WinterBufferConfig
 
 
 class ConfigurationV0(DAOConfigBaseModel):
@@ -237,6 +238,15 @@ class ConfigurationV0(DAOConfigBaseModel):
             "x-ui-section": "Optimization",
             "x-order": 3
         }
+    )
+    winter_buffer: WinterBufferConfig = Field(
+        default_factory=WinterBufferConfig,
+        description="Optional soft winter buffer (vul-in-dal) on top of minimize cost",
+        json_schema_extra={
+            "x-ui-group": "DAO",
+            "x-ui-section": "Winter buffer",
+            "x-order": 4,
+        },
     )
     
     # User Interface

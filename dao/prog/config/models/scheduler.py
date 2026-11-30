@@ -11,6 +11,7 @@ SchedulerAction = Literal[
     'get_meteo_data',
     'get_tibber_data',
     'get_day_ahead_prices',
+    'get_predicted_prices',
     'calc_optimum',
     'clean_data',
     'calc_baseloads',

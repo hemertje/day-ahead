@@ -1,0 +1,16 @@
+{
+  "_comment": "Fragment to merge into options.json — do not replace whole file. Switch off by default.",
+  "winter_buffer": {
+    "enabled": "input_boolean.dao_winter_buffer",
+    "months": [11, 12, 1, 2, 3],
+    "max_valleys": 2,
+    "valley_max_hours": 4,
+    "soc_target": 95,
+    "soc_reserve": 25,
+    "fill_penalty_eur_per_kwh": 0.02,
+    "idle_import_penalty_eur_per_kwh": 0.05,
+    "wp_runway_penalty_eur_per_kwh": 0.03,
+    "pv_intraday_scale": false,
+    "pv_winter_underbias": 0.85
+  }
+}
