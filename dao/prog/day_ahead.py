@@ -8,6 +8,7 @@ import datetime
 import datetime as dt
 import time
 import sys
+import os
 import math
 import pandas as pd
 from mip import Model, xsum, minimize, BINARY, CONTINUOUS, INTEGER
@@ -27,6 +28,29 @@ from dao.prog.winter_buffer_logic import (
     valley_end_indices,
     winter_buffer_active,
 )
+
+
+def add_sos2(model: Model, terms: list) -> None:
+    """SOS2: at most two adjacent weights nonzero.
+
+    Native ``model.add_sos(..., 2)`` when the solver supports it (CBC).
+    HiGHS has no SOS — encode with adjacent segment binaries.
+    ``terms`` is ``[(var, weight), ...]`` like python-mip ``add_sos``.
+    """
+    name = (getattr(model, "solver_name", None) or "").upper()
+    if "HIGHS" not in name:
+        model.add_sos(terms, 2)
+        return
+    weights = [t[0] for t in terms]
+    n = len(weights)
+    if n <= 1:
+        return
+    seg = [model.add_var(var_type=BINARY, name=f"sos2_seg_{i}") for i in range(n - 1)]
+    model += xsum(seg) == 1
+    model += weights[0] <= seg[0]
+    for i in range(1, n - 1):
+        model += weights[i] <= seg[i - 1] + seg[i]
+    model += weights[-1] <= seg[-1]
 
 
 class DaCalc(DaBase):
@@ -438,7 +462,12 @@ class DaCalc(DaBase):
             logging.info(f"pv_ac: {len(pv_org_ac)}")
             logging.info(f"pv_dc: {len(pv_org_dc)}")
 
-        model = Model()
+        # Optional override for local tests (e.g. DAO_MIP_SOLVER=HIGHS).
+        # Empty / unset → python-mip default (CBC).
+        _solver = os.environ.get("DAO_MIP_SOLVER", "").strip()
+        model = Model(solver_name=_solver) if _solver else Model()
+        if _solver:
+            logging.info("MIP solver override: %s", model.solver_name)
 
         ##############################################################
         #                          pv ac
@@ -964,12 +993,12 @@ class DaCalc(DaBase):
                     )
                     == dc_from_ac[b][u]
                 )
-                model.add_sos(
+                add_sos2(
+                    model,
                     [
                         (ac_to_dc_w[b][u][cs], ac_to_dc_samples[b][cs])
                         for cs in range(CS[b])
                     ],
-                    2,
                 )
                 # tot hier constraints laden met sos
 
@@ -1017,12 +1046,12 @@ class DaCalc(DaBase):
                     )
                     == dc_to_ac[b][u]
                 )
-                model.add_sos(
+                add_sos2(
+                    model,
                     [
                         (ac_from_dc_w[b][u][ds], ac_from_dc_samples[b][ds])
                         for ds in range(DS[b])
                     ],
-                    2,
                 )
                 # tot hier constraints ontladen met sos
 
@@ -2412,9 +2441,9 @@ class DaCalc(DaBase):
                     # ieder interval/uur maar een aan
                     model += (xsum(hp_s_on[s][u] for s in range(S))) == 1
                     """
-                    model.add_sos(
+                    add_sos2(
+                        model,
                         [(hp_s_w[u][s], hp_stages[s]["max_power"]) for s in range(S)],
-                        2,
                     )
 
                     # geproduceerde warmte = vermogen in W * COP_schijf /1000 in kWh
@@ -3166,7 +3195,11 @@ class DaCalc(DaBase):
         max_gap = max(0.00001, min(max_gap, 1.0))  # clamp to [0.00001, 1.0]
 
         model.max_mip_gap_abs = max_gap
-        model.max_nodes = 1500
+        _max_nodes = os.environ.get("DAO_MIP_MAX_NODES", "").strip()
+        model.max_nodes = int(_max_nodes) if _max_nodes else 1500
+        _max_seconds = os.environ.get("DAO_MIP_MAX_SECONDS", "").strip()
+        if _max_seconds:
+            model.max_seconds = float(_max_seconds)
         # model.max_seconds = 20
         if self.log_level > logging.DEBUG:
             model.verbose = 0
