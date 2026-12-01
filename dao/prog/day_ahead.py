@@ -5004,6 +5004,20 @@ def main():
                 da_calc.run_task_function("meteo")
                 continue
             if arg.lower() == "prices":
+                # DAO UI injects today only (no date picker). Nordpool uses
+                # end_date=argv date → only that day. After ~23:00 calc sees ≤4
+                # quarters and aborts. Force delivery day = tomorrow when no
+                # explicit end date is given (keeps prices START END ranges).
+                if len(sys.argv) < 4:
+                    tomorrow = (dt.datetime.now() + dt.timedelta(days=1)).strftime(
+                        "%Y-%m-%d"
+                    )
+                    logging.info(
+                        "prices: force Nordpool end_date=%s (was argv=%s)",
+                        tomorrow,
+                        sys.argv[2:] if len(sys.argv) > 2 else [],
+                    )
+                    sys.argv = [sys.argv[0], "prices", tomorrow]
                 da_calc.run_task_function("prices")
                 continue
             if arg.lower() == "tibber":
@@ -5020,6 +5034,16 @@ def main():
                 continue
             if arg.lower() == "train":
                 da_calc.run_task_function("train_ml_predictions")
+                continue
+            # UI task name; stock main() ignored this → silent no-op (exit 0).
+            if arg.lower() in ("get_predicted_prices", "predicted_prices"):
+                if "get_predicted_prices" in getattr(da_calc, "tasks", {}):
+                    da_calc.run_task_function("get_predicted_prices")
+                else:
+                    logging.warning(
+                        "get_predicted_prices niet in tasks — gebruik prices "
+                        "(Nordpool) voor morgen"
+                    )
                 continue
     da_calc.db_da.log_pool_status()
 
