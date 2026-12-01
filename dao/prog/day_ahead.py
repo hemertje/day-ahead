@@ -24,7 +24,11 @@ from utils import (
 import logging
 from dao.prog.da_base import DaBase
 from dao.prog.winter_buffer_logic import (
+    apply_rte_to_fill_mask,
+    compute_fill_mask,
+    compute_pv_surplus_mask,
     compute_valley_mask,
+    runway_quota_kwh,
     valley_end_indices,
     winter_buffer_active,
 )
@@ -228,13 +232,15 @@ class DaCalc(DaBase):
                 interval=self.interval,
             )
             logging.info(
-                "Winter buffer ACTIEF: valleys=%s/%s, soc_target=%.1f%%, "
-                "soc_reserve=%.1f%%, pv_underbias=%.2f",
+                "Winter buffer ACTIEF: valleys=%s/%s, soc_reserve=%.1f%%, "
+                "pv_underbias=%.2f, RTE=%.1f%% source=%s margin=%.2f",
                 sum(1 for x in wb_valley_mask if x),
                 U,
-                wb_params["soc_target"],
                 wb_params["soc_reserve"],
                 wb_params["pv_underbias"],
+                wb_params["rte"] * 100.0,
+                wb_params["rte_source"],
+                wb_params["rte_margin"],
             )
         else:
             wb_valley_mask = [False] * U
@@ -3131,22 +3137,61 @@ class DaCalc(DaBase):
         else:
             p_bat = sum(pt) / U
 
-        # Winter buffer soft extras (linear; no new binaries)
+        # Winter buffer FILL/COVER soft extras (linear; no new binaries)
         wb_fill_cost = model.add_var(var_type=CONTINUOUS, lb=0, ub=1000)
         wb_idle_cost = model.add_var(var_type=CONTINUOUS, lb=0, ub=1000)
         if wb_active:
-            ends = valley_end_indices(wb_valley_mask)
+            # PV surplus vs baseload (b_l aligned to horizon)
+            _pv_sum = [0.0] * U
+            try:
+                for s in range(solar_num):
+                    for u in range(U):
+                        _pv_sum[u] += float(solar_prod[s][u])
+            except Exception:
+                pass
+            _bl = list(b_l) if b_l is not None else [0.0] * U
+            if len(_bl) < U:
+                _bl = _bl + [0.0] * (U - len(_bl))
+            pv_surplus = compute_pv_surplus_mask(
+                _pv_sum,
+                _bl[:U],
+                threshold_kw=float(wb_params.get("pv_surplus_threshold_kw", 0.2)),
+            )
+            wb_fill_mask = compute_fill_mask(wb_valley_mask, pv_surplus)
+            if wb_params.get("rte_gate_enabled", True):
+                wb_fill_mask = apply_rte_to_fill_mask(
+                    wb_fill_mask,
+                    pv_surplus,
+                    pl,
+                    pt,
+                    float(wb_params["rte"]),
+                    float(wb_params["rte_margin"]),
+                )
+            ends = valley_end_indices(wb_fill_mask)
             fill_pen = float(wb_params["fill_penalty"])
             idle_pen = float(wb_params["idle_import_penalty"])
             soc_tgt = float(wb_params["soc_target"])
+            hf = 1.0 if self.interval == "1hour" else 0.25
+            try:
+                free_cap = sum(
+                    float(one_soc[b])
+                    * max(0.0, 100.0 - float(wb_params["soc_reserve"]))
+                    / 100.0
+                    for b in range(B)
+                )
+            except Exception:
+                free_cap = None
+            quota = runway_quota_kwh(_bl[:U], wb_fill_mask, hf, free_cap)
+            # Soft SoC target at FILL ends (toward runway / soc_target)
             fill_expr_terms = []
             for b in range(B):
                 for u_end in ends:
                     deficit = model.add_var(var_type=CONTINUOUS, lb=0, ub=100)
                     model += deficit >= soc_tgt - soc[b][u_end]
                     fill_expr_terms.append(deficit * one_soc[b] * fill_pen)
+            # COVER: idle import outside FILL
             idle_expr_terms = [
-                c_l[u] * idle_pen for u in range(U) if not wb_valley_mask[u]
+                c_l[u] * idle_pen for u in range(U) if not wb_fill_mask[u]
             ]
             if fill_expr_terms:
                 model += wb_fill_cost == xsum(fill_expr_terms)
@@ -3157,10 +3202,17 @@ class DaCalc(DaBase):
             else:
                 model += wb_idle_cost == 0
             logging.info(
-                "Winter buffer soft costs: valley_ends=%s, fill_pen=%.3f, idle_pen=%.3f",
+                "Winter buffer FILL/COVER: fill_slots=%s/%s ends=%s "
+                "fill_pen=%.3f cover_idle_pen=%.3f quota_kwh=%.2f "
+                "RTE=%.1f%%(%s)",
+                sum(1 for x in wb_fill_mask if x),
+                U,
                 ends,
                 fill_pen,
                 idle_pen,
+                quota,
+                float(wb_params["rte"]) * 100.0,
+                wb_params.get("rte_source", "?"),
             )
         else:
             model += wb_fill_cost == 0

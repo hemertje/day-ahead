@@ -2,7 +2,7 @@
 Scheduler configuration models.
 """
 
-from typing import Literal
+from typing import Literal, Optional
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 
@@ -65,7 +65,7 @@ class SchedulerConfig(BaseModel):
             "x-order": 1
         }
     )
-    offset: int | None = Field(
+    offset: Optional[int] = Field(
         default=10,
         ge=0,
         le=60,
